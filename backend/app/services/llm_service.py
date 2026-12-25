@@ -7,8 +7,9 @@ from groq import APIStatusError, APITimeoutError, AsyncGroq, RateLimitError
 from pydantic import ValidationError
 
 from app.config import settings
+from app.prompts.evaluator import build_evaluator_messages
 from app.prompts.margaret import build_turn_messages
-from app.schemas import LLMTurnOutput, SessionState
+from app.schemas import LLMTurnOutput, SessionFeedback, SessionState
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +49,24 @@ async def generate_margaret_turn(
     student_text: str,
 ) -> tuple[LLMTurnOutput, str]:
     """Run Margaret's turn through the configured Groq model fallback chain."""
+    messages = build_turn_messages(state, student_text)
+    return await _run_json_fallback_chain(
+        messages=messages,
+        max_tokens=settings.max_turn_tokens,
+        temperature=0.6,
+        schema_cls=LLMTurnOutput,
+    )
+
+
+async def _run_json_fallback_chain(
+    messages: list[dict[str, str]],
+    max_tokens: int,
+    temperature: float,
+    schema_cls,
+):
     if not settings.groq_api_key:
         raise ValueError("GROQ_API_KEY is not configured.")
 
-    messages = build_turn_messages(state, student_text)
     client = AsyncGroq(
         api_key=settings.groq_api_key,
         timeout=settings.llm_timeout_seconds,
@@ -64,12 +79,12 @@ async def generate_margaret_turn(
                 model=model,
                 messages=messages,
                 response_format={"type": "json_object"},
-                temperature=0.6,
-                max_tokens=settings.max_turn_tokens,
+                temperature=temperature,
+                max_tokens=max_tokens,
             )
             content = completion.choices[0].message.content or ""
             payload = _extract_json_object(content)
-            parsed = LLMTurnOutput.model_validate(payload)
+            parsed = schema_cls.model_validate(payload)
             return parsed, model
         except (ValidationError, ValueError, json.JSONDecodeError) as exc:
             logger.warning("Model %s returned invalid JSON/schema: %s", model, exc)
@@ -83,3 +98,14 @@ async def generate_margaret_turn(
             raise
 
     raise RuntimeError(f"All LLM models in fallback chain failed: {last_error}")
+
+
+async def evaluate_session(state: SessionState) -> tuple[SessionFeedback, str]:
+    """Run the dedicated end-of-session evaluator LLM call."""
+    messages = build_evaluator_messages(state)
+    return await _run_json_fallback_chain(
+        messages=messages,
+        max_tokens=settings.max_eval_tokens,
+        temperature=0.3,
+        schema_cls=SessionFeedback,
+    )
